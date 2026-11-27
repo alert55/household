@@ -7,10 +7,16 @@ design in Claude Design, reading and writing a live Supabase project.
 
 ## Using it
 
-It is published at **https://alert55.github.io/household/**, straight from
-`main` by GitHub Pages — every push is live a minute later. On a phone, open
-that address and add it to the home screen (Safari: Share → Add to Home Screen;
-Chrome: ⋮ → Add to Home screen). It then opens full-screen, like an app.
+It is published at **https://household.nuttapong.online/**, straight from
+`main` by GitHub Pages — every push is live a minute later. `CNAME` names that
+address; the DNS for it is a `household` CNAME to `alert55.github.io` at the
+registrar. On a phone, open that address and add it to the home screen
+(Safari: Share → Add to Home Screen; Chrome: ⋮ → Add to Home screen). It then
+opens full-screen, like an app.
+
+A home-screen app belongs to the address it was added from. If the address
+ever changes, the old icon stops working: open the new address, sign in again
+and add it to the home screen afresh.
 
 Sign in with your email. The email carries a code and a link: type the code.
 The link only works in the browser that opens it, and on an iPhone that is
