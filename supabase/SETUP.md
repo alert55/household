@@ -103,10 +103,15 @@ app.
 It refuses to run if that address has not signed in yet, or is already in a
 household, so running it twice does no harm.
 
+It creates the household, its people and the weekly budget, and nothing else:
+no sample tasks, events or bills. Everything on the board is added by an adult
+from the app, so a child's points and streaks only ever come from real work.
+
 ## 8. Check it is working
 
-The board should show today's tasks, the water bill under *Needs you*, and the
-swim class under *Coming up* on the Tasks screen.
+The board starts empty. Tap `+` and add a task for today, assigned to the
+child, with some points: it should appear on Home straight away, and ticking
+it should add those points to the child's total on the Tasks screen.
 
 The hourly job, in the SQL editor:
 

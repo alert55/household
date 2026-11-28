@@ -2,7 +2,11 @@
 --
 -- Run once, in the Supabase SQL editor, AFTER you have signed in to the app at
 -- least once. Signing in is what creates your account; this links it to a new
--- household and gives that household something to show.
+-- household and puts its people in it.
+--
+-- It adds no tasks, events, bills or pantry items. Those are the household's
+-- own, added in the app by an adult; anything made up here would earn a child
+-- points and streaks nobody worked for.
 --
 -- Change the lines marked EDIT before running. The names are placeholders on
 -- purpose — this file lives in a public repository.
@@ -21,12 +25,12 @@ declare
   other_name text := 'Sam';    -- a second adult, who can sign in later
   child_name text := 'Alex';
 
-  uid     uuid;
-  hh      uuid;
-  me      uuid;
-  other   uuid;
-  child   uuid;
-  today_n int := extract(day from current_date)::int;
+  -- EDIT: the weekly spending ceiling on the Money screen. The app has no
+  -- screen for changing it yet.
+  weekly_budget numeric := 6000;
+
+  uid uuid;
+  hh  uuid;
 begin
   select id into uid from auth.users where lower(email) = lower(my_email);
   if uid is null then
@@ -42,42 +46,16 @@ begin
   insert into household (name) values (home_name) returning id into hh;
 
   insert into member (household_id, user_id, display_name, role, accent)
-  values (hh, uid, my_name, 'adult', 'sage') returning id into me;
+  values (hh, uid, my_name, 'adult', 'sage');
 
-  -- No user_id: a member does not need a login to be assigned chores.
+  -- No user_id: a member does not need a login to be assigned work.
   insert into member (household_id, display_name, role, accent)
-  values (hh, other_name, 'adult', 'clay') returning id into other;
+  values (hh, other_name, 'adult', 'clay');
 
   insert into member (household_id, display_name, role, accent)
-  values (hh, child_name, 'child', 'gold') returning id into child;
+  values (hh, child_name, 'child', 'gold');
 
-  insert into budget (household_id, period, amount) values (hh, 'weekly', 6000);
-
-  -- ── Things to show on the first day ───────────────────────────────────
-
-  -- Inserting a task is enough: the trigger from 0002 materialises today's
-  -- occurrence and the sixty days after it.
-  insert into task (household_id, title, default_assignee_id, recurrence_freq, by_weekday, due_time, points) values
-    (hh, 'Dishes after dinner', me,    'daily',  null,        '19:00', 0),
-    (hh, 'Laundry',             other, 'weekly', '{6}',       null,    0),
-    (hh, 'Feed the dog',        child, 'daily',  null,        null,    5),
-    (hh, 'Homework',            child, 'weekly', '{1,2,3,4,5}', null,  10),
-    (hh, 'Tidy toys',           child, 'daily',  null,        null,    10);
-
-  insert into pantry_item (household_id, name, is_low, marked_low_at) values
-    (hh, 'Milk',      true,  now()),
-    (hh, 'Rice',      true,  now()),
-    (hh, 'Eggs',      false, null),
-    (hh, 'Coffee',    false, null),
-    (hh, 'Dish soap', false, null);
-
-  -- A series each, so repeating things are there from the start. 0003's
-  -- triggers generate the instances.
-  insert into bill_series (household_id, label, amount, recurrence_freq, by_monthday, starts_on)
-  values (hh, 'Water bill', 740, 'monthly', least(today_n, 28), current_date);
-
-  insert into event_series (household_id, title, subject_id, responsible_id, at_time, recurrence_freq, by_weekday, starts_on)
-  values (hh, 'Swim class', child, other, '17:30', 'weekly', '{5}', current_date);
+  insert into budget (household_id, period, amount) values (hh, 'weekly', weekly_budget);
 
   raise notice 'Created "%" with % as its first adult. Reload the app.', home_name, my_email;
 end
