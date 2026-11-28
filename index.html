@@ -69,9 +69,9 @@
       <section class="card card--dark span-2" id="needs-card" aria-labelledby="needs-h" hidden>
         <div class="card__head">
           <h2 class="eyebrow eyebrow--gold" id="needs-h">Needs you</h2>
-          <a class="link link--dim" href="#tasks">Clear all →</a>
+          <button class="link link--dim" id="needs-clear" type="button" hidden>Clear all</button>
         </div>
-        <ul class="needs" id="needs-list"></ul>
+        <ul class="needs needs--ticks" id="needs-list"></ul>
       </section>
 
       <section class="card today span-2" aria-labelledby="today-h">
@@ -189,7 +189,7 @@
         <div class="card__head">
           <h2 class="eyebrow eyebrow--gold" id="carried-h">Carried over</h2>
         </div>
-        <ul class="needs" id="carried-list"></ul>
+        <ul class="needs needs--ticks" id="carried-list"></ul>
       </section>
 
       <p class="eyebrow span-2 section-label">Today, by person</p>

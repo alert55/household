@@ -61,24 +61,42 @@
   // tap away on Tasks, which lists them all.
   const HOME_SLIPPED = 5;
 
-  function renderNeeds(items) {
+  function renderNeeds(items, me) {
     const card = $('needs-card');
     if (!items || !items.length) { card.hidden = true; return; }
     card.hidden = false;
-    $('needs-h').textContent = 'Needs you · ' + items.length;
 
-    const slipped = items.filter(i => i.kind === 'occurrence');
-    const shown = slipped.slice(0, HOME_SLIPPED).concat(items.filter(i => i.kind !== 'occurrence'));
+    // Ticked ones stay for the day, crossed out, but no longer need anyone.
+    const slipped = items.filter(i => i.kind === 'occurrence' && !i.done);
+    const ticked = items.filter(i => i.kind === 'occurrence' && i.done);
+    const others = items.filter(i => i.kind !== 'occurrence');
+    $('needs-h').textContent = 'Needs you · ' + (slipped.length + others.length);
+
+    const shown = slipped.slice(0, HOME_SLIPPED).concat(others, ticked);
     const more = slipped.length - Math.min(slipped.length, HOME_SLIPPED);
+
+    renderClearAll(slipped, me);
 
     fill($('needs-list'), shown.map(item => {
       const row = el('li', 'needs__row');
-      row.appendChild(el('span', 'dot' + (item.urgent ? '' : ' dot--calm')));
-
       const text = el('div', 'needs__text');
-      text.appendChild(el('p', 'needs__title', item.title));
+
+      if (item.kind === 'occurrence') {
+        // A chore is ticked off here exactly as on Today; tapping the name
+        // ticks it too.
+        const box = slipCheck(item, 'needs', refreshHome);
+        row.appendChild(box);
+        const title = el('label', 'needs__title', item.title);
+        title.setAttribute('for', box.id);
+        text.appendChild(title);
+      } else {
+        row.appendChild(el('span', 'dot' + (item.urgent ? '' : ' dot--calm')));
+        text.appendChild(el('p', 'needs__title', item.title));
+      }
       text.appendChild(el('p', 'needs__meta', item.meta));
       row.appendChild(text);
+
+      if (item.done) return row;
 
       // No action when there is nothing this member may do about it — a child
       // cannot pay, and nobody nudges themselves.
@@ -93,6 +111,61 @@
       }
       return row;
     }).concat(more ? [moreRow(el('a', 'link link--dim', more + ' more on Tasks →'), '#tasks')] : []));
+  }
+
+  // A slipped row stands for a run of misses, so its box ticks (or unticks)
+  // every one of them. Late is still done: a child's points are earned.
+  function slipCheck(item, prefix, after) {
+    const box = document.createElement('input');
+    box.className = 'check';
+    box.type = 'checkbox';
+    box.id = prefix + '-slip-' + item.id;
+    box.checked = Boolean(item.done);
+    box.addEventListener('change', async () => {
+      const wanted = box.checked;
+      box.disabled = true;
+      try {
+        await Promise.all((item.ids || [item.id]).map(id => data.setOccurrenceDone(id, wanted)));
+        await after();
+      } catch (err) {
+        box.checked = !wanted;
+        flash('Could not save that — ' + (err.message || 'try again'), 'bad');
+      } finally {
+        box.disabled = false;
+      }
+    });
+    return box;
+  }
+
+  // Clearing skips every slipped chore, including those only listed on Tasks:
+  // no points, and a repeating one counts as a day off rather than a miss.
+  // Adults only, like any skip — the database refuses anyone else. Two taps,
+  // because it cannot be undone from here.
+  function renderClearAll(slipped, me) {
+    const button = $('needs-clear');
+    const ids = slipped.reduce((all, i) => all.concat(i.ids || [i.id]), []);
+    button.hidden = !(me && me.role === 'adult' && ids.length);
+    button.disabled = false;
+    button.textContent = 'Clear all';
+    let armed = null;
+
+    button.onclick = async () => {
+      if (!armed) {
+        button.textContent = 'Tap again to clear ' + slipped.length;
+        armed = setTimeout(() => { armed = null; button.textContent = 'Clear all'; }, 4000);
+        return;
+      }
+      clearTimeout(armed);
+      button.disabled = true;
+      button.textContent = '…';
+      try {
+        await Promise.all(ids.map(id => data.skipOccurrence(id)));
+        flash('Cleared. No points, and no streak broken.', 'good');
+      } catch (err) {
+        flash(err.message || 'That did not work.', 'bad');
+      }
+      await refreshHome();
+    };
   }
 
   // The last row of a capped list: a link elsewhere, or a button that expands.
@@ -247,7 +320,7 @@
     avatar.textContent = board.me.initial;
     avatar.className = 'avatar avatar--' + board.me.accent;
 
-    renderNeeds(board.needsYou);
+    renderNeeds(board.needsYou, board.me);
     renderPeople(board.today.people);
     renderTasks(board.today);
     renderStreak(board.streak);
@@ -271,21 +344,25 @@
   const CARRIED_SHOWN = 10;
 
   function renderCarried(slipped, all) {
-    const shown = all ? slipped : slipped.slice(0, CARRIED_SHOWN);
+    const open = slipped.filter(o => !o.done);
+    const shown = (all ? open : open.slice(0, CARRIED_SHOWN)).concat(slipped.filter(o => o.done));
     const rows = shown.map(o => {
       const row = el('li', 'needs__row');
-      row.appendChild(el('span', 'dot'));
+      const box = slipCheck(o, 'carried', refreshTasks);
+      row.appendChild(box);
       const text = el('div', 'needs__text');
-      text.appendChild(el('p', 'needs__title', o.title));
+      const title = el('label', 'needs__title', o.title);
+      title.setAttribute('for', box.id);
+      text.appendChild(title);
       text.appendChild(el('p', 'needs__meta', o.meta));
       row.appendChild(text);
       return row;
     });
-    if (shown.length < slipped.length) {
-      const button = el('button', 'link link--dim', 'Show ' + (slipped.length - shown.length) + ' more');
+    if (!all && open.length > CARRIED_SHOWN) {
+      const button = el('button', 'link link--dim', 'Show ' + (open.length - CARRIED_SHOWN) + ' more');
       button.type = 'button';
       button.addEventListener('click', () => renderCarried(slipped, true));
-      rows.push(moreRow(button));
+      rows.splice(CARRIED_SHOWN, 0, moreRow(button));
     }
     fill($('carried-list'), rows);
   }
@@ -300,7 +377,7 @@
       carried.hidden = true;
     } else {
       carried.hidden = false;
-      $('carried-h').textContent = 'Carried over · ' + t.slipped.length;
+      $('carried-h').textContent = 'Carried over · ' + t.slipped.filter(o => !o.done).length;
       renderCarried(t.slipped, false);
     }
 

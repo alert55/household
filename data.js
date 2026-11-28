@@ -387,7 +387,18 @@
         action: me.role === 'adult' ? 'Pay' : null
       }));
 
-    return demo.needsYou.map(item => {
+    const open = demo.needsYou.filter(item => !item.completed && !item.skipped);
+    const ticked = demo.needsYou.filter(item => item.completed).map(item => ({
+      id: item.id,
+      ids: [item.id],
+      kind: 'occurrence',
+      title: item.title,
+      meta: demo.members[item.assignee].name + ' · done today',
+      urgent: false,
+      done: true
+    }));
+
+    return open.map(item => {
       const assignee = demo.members[item.assignee];
       const mine = assignee.key === me.key;
       const nudges = demo.nudges.filter(n => n.occurrenceId === item.id);
@@ -402,15 +413,17 @@
 
       return {
         id: item.id,
+        ids: [item.id],
         kind: 'occurrence',
         title: item.title,
         meta: meta,
         urgent: item.urgent,
+        done: false,
         // Nobody nudges themselves, and nudging twice is not a thing.
         action: (mine || fromMe) ? null : 'Nudge',
         status: fromMe ? (fromMe.seen ? 'Seen' : 'Nudged') : null
       };
-    }).concat(bills).concat(me.role !== 'adult' ? [] : demo.redemptions.filter(d => d.status === 'requested').map(d => ({
+    }).concat(ticked).concat(bills).concat(me.role !== 'adult' ? [] : demo.redemptions.filter(d => d.status === 'requested').map(d => ({
       id: d.id,
       kind: 'request',
       title: demo.members[d.member].name + ' asked for ' + demo.rewards.find(r => r.id === d.reward).label,
@@ -534,10 +547,12 @@
       return {
         date: DAYS[now.getDay()] + ', ' + MONTHS[now.getMonth()] + ' ' + now.getDate(),
         events: demoEvents().slice(0, 5),
-        slipped: demo.needsYou.filter(n => n.kind === 'occurrence').map(n => ({
+        slipped: demo.needsYou.filter(n => n.kind === 'occurrence' && !n.skipped).map(n => ({
           id: n.id,
+          ids: [n.id],
           title: n.title,
-          meta: demo.members[n.assignee].name + ' · ' + n.slipped
+          meta: demo.members[n.assignee].name + ' · ' + (n.completed ? 'done today' : n.slipped),
+          done: Boolean(n.completed)
         })),
         people: demoByPerson().map(p => ({
           key: p.key, name: p.name, initial: p.initial, accent: p.accent, role: p.role,
@@ -579,7 +594,7 @@
     },
 
     async skipOccurrence(id) {
-      const o = demo.occurrences.find(x => x.id === id);
+      const o = demo.occurrences.find(x => x.id === id) || demo.needsYou.find(x => x.id === id);
       if (!o) throw new Error('no such task');
       if (demo.me.role !== 'adult') throw new Error('only an adult can skip a task');
       if (o.completed) throw new Error('that one is already done');
@@ -870,7 +885,7 @@
     },
 
     async setOccurrenceDone(id, done) {
-      const row = demo.occurrences.find(o => o.id === id);
+      const row = demo.occurrences.find(o => o.id === id) || demo.needsYou.find(o => o.id === id);
       if (row) row.completed = done;
       return true;
     },
@@ -1055,9 +1070,14 @@
         const cur = c.household.currency;
         const today = todayIn(tz);
 
-        const [openToday, slipped, bills, streaks, low, spend, budget, ev, nudges] = await Promise.all([
+        const [openToday, slipped, lateDone, bills, streaks, low, spend, budget, ev, nudges] = await Promise.all([
           sb.from('occurrence_current').select('*').eq('household_id', c.household.id).eq('due_on', today).eq('skipped', false),
           sb.from('occurrence_current').select('*').eq('household_id', c.household.id).eq('slipped', true).lt('due_on', today).order('due_on'),
+          // Slipped ones ticked off late. They stay on Needs you, crossed out,
+          // for the rest of the day they were ticked — as today's do on Today —
+          // so a tick can be seen to have worked, and undone. A day and a half
+          // back is enough to cover "today" in any timezone; dateIn trims it.
+          sb.from('occurrence_current').select('*').eq('household_id', c.household.id).lt('due_on', today).gte('completed_at', new Date(Date.now() - 36 * 3600 * 1000).toISOString()).order('due_on'),
           sb.from('bill').select('*').eq('household_id', c.household.id).is('paid_at', null).is('skipped_at', null).lte('due_on', today).order('due_on'),
           sb.from('streak_current').select('*').eq('household_id', c.household.id).order('length', { ascending: false }).limit(1),
           sb.from('pantry_item').select('name').eq('household_id', c.household.id).eq('is_low', true),
@@ -1113,16 +1133,29 @@
 
           return {
             id: o.id,
+            // The row stands for the whole run, so ticking it or clearing it
+            // acts on every miss in it, not only the latest.
+            ids: ids,
             kind: 'occurrence',
             title: o.title,
             meta: meta,
             urgent: true,
+            done: false,
             // Nothing to nudge if it is already yours, nobody holds it, or you
             // have nudged about it already.
             action: (!mine && o.effective_assignee_id && !fromMe) ? 'Nudge' : null,
             status: fromMe ? (fromMe.seen_at ? 'Seen' : 'Nudged') : null
           };
-        }).concat((bills.data || []).map(b => ({
+        }).concat(groupSlipped((lateDone.data || []).filter(r =>
+          dateIn(r.completed_at, tz) === today)).map(g => ({
+          id: g.latest.id,
+          ids: g.rows.map(r => r.id),
+          kind: 'occurrence',
+          title: g.latest.title,
+          meta: (initialName(c, g.latest.effective_assignee_id) || 'Unassigned') + ' · done today',
+          urgent: false,
+          done: true
+        }))).concat((bills.data || []).map(b => ({
           id: b.id,
           kind: 'bill',
           title: b.label + ' · ' + money(b.amount, cur),
@@ -1153,7 +1186,7 @@
         return {
           date: dayName(today) + ', ' + MONTHS[Number(today.slice(5, 7)) - 1] + ' ' + Number(today.slice(8, 10)),
           greeting: 'Morning, ' + c.me.display_name,
-          me: { name: c.me.display_name, initial: initial(c.me), accent: c.me.accent },
+          me: { name: c.me.display_name, initial: initial(c.me), accent: c.me.accent, role: c.me.role },
           needsYou: needsYou,
           today: {
             done: done,
@@ -1202,9 +1235,10 @@
         const c = await context();
         const today = todayIn(c.household.timezone);
 
-        const [todayRes, slippedRes, streakRes, eventRes, balanceRes] = await Promise.all([
+        const [todayRes, slippedRes, lateRes, streakRes, eventRes, balanceRes] = await Promise.all([
           sb.from('occurrence_current').select('*').eq('household_id', c.household.id).eq('due_on', today).eq('skipped', false),
           sb.from('occurrence_current').select('*').eq('household_id', c.household.id).eq('slipped', true).lt('due_on', today).order('due_on'),
+          sb.from('occurrence_current').select('*').eq('household_id', c.household.id).lt('due_on', today).gte('completed_at', new Date(Date.now() - 36 * 3600 * 1000).toISOString()).order('due_on'),
           sb.from('streak_current').select('*').eq('household_id', c.household.id),
           sb.from('event').select('*').eq('household_id', c.household.id).is('skipped_at', null).gte('starts_at', new Date().toISOString()).order('starts_at').limit(5),
           sb.from('points_balance').select('member_id, available').eq('household_id', c.household.id)
@@ -1267,10 +1301,19 @@
           date: dayName(today) + ', ' + MONTHS[Number(today.slice(5, 7)) - 1] + ' ' + Number(today.slice(8, 10)),
           slipped: groupSlipped(slippedRes.data || []).map(g => ({
             id: g.latest.id,
+            ids: g.rows.map(r => r.id),
             title: g.latest.title,
             meta: (initialName(c, g.latest.effective_assignee_id) || 'Unassigned') +
-              ' · ' + slippedLabel(g, today)
-          })),
+              ' · ' + slippedLabel(g, today),
+            done: false
+          })).concat(groupSlipped((lateRes.data || []).filter(r =>
+            dateIn(r.completed_at, c.household.timezone) === today)).map(g => ({
+            id: g.latest.id,
+            ids: g.rows.map(r => r.id),
+            title: g.latest.title,
+            meta: (initialName(c, g.latest.effective_assignee_id) || 'Unassigned') + ' · done today',
+            done: true
+          }))),
           people: people,
           events: (eventRes.data || []).map(e => {
             const on = e.occurs_on || e.starts_at.slice(0, 10);
