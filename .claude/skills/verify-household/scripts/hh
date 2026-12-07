@@ -1,0 +1,219 @@
+#!/usr/bin/env bash
+# hh: launch, check, drive and stop a demo-mode Household instance for
+# verification. See ../SKILL.md. Every drive command is appended, with its
+# output and exit code, to the run's evidence/transcript.log.
+#
+#   hh launch            stage a demo copy, serve it, start headless Chrome, wait until Home draws
+#   hh doctor            read-only: is this instance ours, alive, demo, current code?
+#   hh runs              list runs this script started and whether they are alive
+#   hh stop              stop the current run (or $HH_RUN_ID); evidence is kept
+#   hh goto|click|fill|choose|press|text|expect|aria|shot|wait|probe ...   drive it (cdp.mjs)
+#
+# Several runs can live side by side: each gets its own ports, profile and
+# state. Commands act on the newest run unless HH_RUN_ID names another.
+
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="$(cd "$HERE/../../../.." && pwd)"
+STATE_ROOT="${HH_STATE_ROOT:-${TMPDIR:-/tmp}}"
+STATE_ROOT="${STATE_ROOT%/}/verify-household"
+EVIDENCE_ROOT="${HH_EVIDENCE_ROOT:-$REPO/.claude/verify-evidence}"
+CHROME="${HH_CHROME:-/Applications/Google Chrome.app/Contents/MacOS/Google Chrome}"
+# What the app is made of: copied as-is, except config.js, which hh writes empty.
+APP_FILES=(index.html app.js data.js styles.css manifest.json icons)
+# Compared against what the instance serves, by doctor.
+CODE_FILES=(index.html app.js data.js styles.css)
+
+die() { echo "hh: $*" >&2; exit 1; }
+
+port_free() { ! lsof -nP -iTCP:"$1" -sTCP:LISTEN -t >/dev/null 2>&1; }
+pick_port() { local p="$1"; while ! port_free "$p"; do p=$((p + 1)); done; echo "$p"; }
+owns_port() { lsof -nP -iTCP:"$2" -sTCP:LISTEN -t 2>/dev/null | grep -qx "$1"; }
+alive() { kill -0 "$1" 2>/dev/null; }
+
+load_run() {
+  RUN_ID="${HH_RUN_ID:-$(cat "$STATE_ROOT/current" 2>/dev/null || true)}"
+  [ -n "$RUN_ID" ] || die "no run; start one with: hh launch"
+  RUN_DIR="$STATE_ROOT/$RUN_ID"
+  [ -f "$RUN_DIR/run.env" ] || die "run $RUN_ID has no state at $RUN_DIR (already stopped?)"
+  # shellcheck disable=SC1091
+  . "$RUN_DIR/run.env"
+  export HH_URL HH_CDP_PORT HH_EVIDENCE
+}
+
+# Kills only the processes this run recorded, never by name.
+kill_run() {
+  local pid
+  for pid in "$@"; do
+    [ -n "$pid" ] || continue
+    alive "$pid" || continue
+    kill "$pid" 2>/dev/null || true
+    for _ in $(seq 1 50); do alive "$pid" || break; sleep 0.1; done
+    if alive "$pid"; then kill -9 "$pid" 2>/dev/null || true; fi
+  done
+}
+
+cmd_launch() {
+  command -v node >/dev/null || die "node is not installed (brew install node)"
+  command -v python3 >/dev/null || die "python3 is not installed"
+  [ -x "$CHROME" ] || die "Chrome not found at $CHROME (set HH_CHROME)"
+
+  RUN_ID="${HH_RUN_ID:-$(date +%Y%m%d-%H%M%S)}"
+  RUN_DIR="$STATE_ROOT/$RUN_ID"
+  [ ! -e "$RUN_DIR" ] || die "run $RUN_ID already exists; hh stop it, or set another HH_RUN_ID"
+
+  # 8792 is the developer's own server (live data); never take it.
+  local port cdp
+  port="${HH_PORT:-$(pick_port 8793)}"
+  cdp="${HH_DEBUG_PORT:-$(pick_port 9333)}"
+  [ "$port" != 8792 ] || die "8792 belongs to the developer's live server; pick another HH_PORT"
+  port_free "$port" || die "port $port is in use"
+  port_free "$cdp" || die "port $cdp is in use"
+
+  local evidence="$EVIDENCE_ROOT/$RUN_ID"
+  mkdir -p "$RUN_DIR/site" "$RUN_DIR/profile" "$evidence"
+
+  # Stage the demo copy. config.js is verification scaffolding: empty, so the
+  # app runs on in-memory demo data and nothing reaches Supabase.
+  local f
+  for f in "${APP_FILES[@]}"; do cp -R "$REPO/$f" "$RUN_DIR/site/"; done
+  cat >"$RUN_DIR/site/config.js" <<'EOF'
+// Verification scaffolding written by hh launch: empty config = demo mode.
+// In-memory data only, nothing reaches Supabase. Deleted by hh stop.
+window.HOUSEHOLD_CONFIG = {};
+EOF
+
+  # If anything below fails, take down what was started and keep the logs.
+  local server_pid="" chrome_pid=""
+  trap 'echo "hh: launch failed; cleaning up run '"$RUN_ID"'" >&2; kill_run "$chrome_pid" "$server_pid"; cp "$RUN_DIR"/*.log "$evidence"/ 2>/dev/null || true; rm -rf "$RUN_DIR"' ERR
+
+  nohup python3 -m http.server "$port" --bind 127.0.0.1 --directory "$RUN_DIR/site" \
+    >"$RUN_DIR/server.log" 2>&1 &
+  server_pid=$!
+
+  nohup "$CHROME" --headless=new \
+    --remote-debugging-address=127.0.0.1 --remote-debugging-port="$cdp" \
+    --user-data-dir="$RUN_DIR/profile" \
+    --no-first-run --no-default-browser-check --disable-extensions --disable-sync \
+    --window-size=375,812 about:blank \
+    >"$RUN_DIR/chrome.log" 2>&1 &
+  chrome_pid=$!
+
+  local ok=""
+  for _ in $(seq 1 100); do
+    if curl -sf "http://127.0.0.1:$port/index.html" >/dev/null && curl -sf "http://127.0.0.1:$cdp/json/version" >/dev/null; then ok=1; break; fi
+    sleep 0.1
+  done
+  [ -n "$ok" ] || { false; }
+
+  cat >"$RUN_DIR/run.env" <<EOF
+RUN_ID='$RUN_ID'
+SITE_DIR='$RUN_DIR/site'
+SERVER_PID='$server_pid'
+CHROME_PID='$chrome_pid'
+PORT='$port'
+HH_URL='http://127.0.0.1:$port'
+HH_CDP_PORT='$cdp'
+HH_EVIDENCE='$evidence'
+EOF
+  echo "$RUN_ID" >"$STATE_ROOT/current"
+  {
+    echo "run:      $RUN_ID"
+    echo "started:  $(date '+%d/%m/%Y %H:%M:%S')"
+    echo "commit:   $(git -C "$REPO" rev-parse --short HEAD 2>/dev/null)$(git -C "$REPO" diff --quiet -- "${CODE_FILES[@]}" 2>/dev/null || echo ' + uncommitted changes')"
+    echo "url:      http://127.0.0.1:$port (demo mode)"
+  } >"$evidence/run.txt"
+
+  # Ready means usable: Home has drawn its demo board, not just that a port answers.
+  HH_URL="http://127.0.0.1:$port" HH_CDP_PORT="$cdp" HH_EVIDENCE="$evidence" \
+    node "$HERE/cdp.mjs" goto / >/dev/null
+  HH_URL="http://127.0.0.1:$port" HH_CDP_PORT="$cdp" HH_EVIDENCE="$evidence" \
+    node "$HERE/cdp.mjs" wait --text "Demo data" >/dev/null
+  trap - ERR
+
+  echo "READY run=$RUN_ID url=http://127.0.0.1:$port debug=$cdp"
+  echo "evidence: $evidence"
+}
+
+cmd_doctor() {
+  load_run
+  local bad=0
+  # check "<what>" <command...>: runs the command, reports ok or FAIL, never exits.
+  check() { local what="$1"; shift; if "$@"; then echo "ok    $what"; else echo "FAIL  $what"; bad=1; fi; }
+  served_demo() { local cfg; cfg="$(curl -sf "$HH_URL/config.js")" && ! grep -q supabaseUrl <<<"$cfg"; }
+  stale_files() { local f; for f in "${CODE_FILES[@]}"; do curl -sf "$HH_URL/$f" | cmp -s - "$REPO/$f" || printf ' %s' "$f"; done; }
+  on_instance() { grep -q "\"url\":\"$HH_URL" <<<"$1" && ! grep -q '"screen":null' <<<"$1"; }
+
+  check "web server running (pid $SERVER_PID)" alive "$SERVER_PID"
+  check "port $PORT belongs to that server" owns_port "$SERVER_PID" "$PORT"
+  check "headless Chrome running (pid $CHROME_PID)" alive "$CHROME_PID"
+  check "debug port $HH_CDP_PORT belongs to that Chrome" owns_port "$CHROME_PID" "$HH_CDP_PORT"
+  check "demo mode: served config.js has no Supabase project" served_demo
+
+  local stale
+  stale="$(stale_files)"
+  check "serves the checkout's current code${stale:+ (stale:$stale; stop and relaunch)}" test -z "$stale"
+
+  local where
+  where="$(node "$HERE/cdp.mjs" probe 2>&1 || true)"
+  check "page is on this instance with a screen showing: $where" on_instance "$where"
+
+  if [ "$bad" = 0 ]; then
+    echo "doctor: run $RUN_ID is fit to drive"
+  else
+    echo "doctor: do not drive run $RUN_ID; hh stop it and hh launch again"
+    return 1
+  fi
+}
+
+cmd_runs() {
+  local d id
+  [ -d "$STATE_ROOT" ] || { echo "no runs"; return; }
+  for d in "$STATE_ROOT"/*/; do
+    [ -f "$d/run.env" ] || continue
+    id="$(basename "$d")"
+    ( . "$d/run.env"
+      s=down; alive "$SERVER_PID" && s=up
+      c=down; alive "$CHROME_PID" && c=up
+      echo "$id  server=$s chrome=$c  $HH_URL  evidence=$HH_EVIDENCE" )
+  done
+}
+
+cmd_stop() {
+  load_run
+  kill_run "$CHROME_PID" "$SERVER_PID"
+  port_free "$PORT" && port_free "$HH_CDP_PORT" || die "a port of run $RUN_ID is still taken; look with: lsof -nP -iTCP:$PORT -iTCP:$HH_CDP_PORT"
+  cp "$RUN_DIR"/server.log "$HH_EVIDENCE"/server.log 2>/dev/null || true
+  rm -rf "$RUN_DIR"
+  [ "$(cat "$STATE_ROOT/current" 2>/dev/null)" != "$RUN_ID" ] || rm -f "$STATE_ROOT/current"
+  [ -d "$HH_EVIDENCE" ] || die "evidence directory $HH_EVIDENCE is missing"
+  echo "stopped run $RUN_ID; evidence kept in $HH_EVIDENCE:"
+  ls -1 "$HH_EVIDENCE" | sed 's/^/  /'
+}
+
+cmd_drive() {
+  load_run
+  local out rc
+  set +e
+  out="$(node "$HERE/cdp.mjs" "$@" 2>&1)"
+  rc=$?
+  set -e
+  printf '%s\n' "$out"
+  {
+    printf '\n[%s] $ hh' "$(date +%H:%M:%S)"
+    printf ' %q' "$@"
+    printf '\n%s\n(exit %s)\n' "$out" "$rc"
+  } >>"$HH_EVIDENCE/transcript.log"
+  return "$rc"
+}
+
+case "${1:-help}" in
+  launch) cmd_launch ;;
+  doctor) cmd_doctor ;;
+  runs) cmd_runs ;;
+  stop) cmd_stop ;;
+  goto | click | fill | choose | press | text | expect | aria | shot | wait | probe) cmd_drive "$@" ;;
+  help | -h | --help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) die "unknown command $1; hh help" ;;
+esac

@@ -9,3 +9,6 @@ desktop.ini
 
 # Local Claude Code state
 .claude/settings.local.json
+
+# Proof captured by the verify-household skill (screenshots, transcripts)
+.claude/verify-evidence/
