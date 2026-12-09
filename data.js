@@ -214,7 +214,7 @@
       { id: 'o-dog', title: 'Feed the dog', assignee: 'alex', time: null, at: null, points: 5, completed: false },
       { id: 'o-toys', title: 'Tidy toys', assignee: 'alex', time: null, at: null, points: 10, completed: false },
       { id: 'o-laundry', title: 'Laundry', assignee: 'sam', time: null, at: null, points: 0, completed: false },
-      { id: 'o-homework', title: 'Homework', assignee: 'alex', time: null, at: null, points: 10, completed: true },
+      { id: 'o-homework', title: 'Homework', assignee: 'alex', time: null, at: null, points: 10, completed: true, pointsAwarded: 10 },
       { id: 'o-plants', title: 'Water the plants', assignee: 'sam', time: null, at: null, points: 0, completed: true },
       { id: 'o-grocery', title: 'Grocery run', assignee: 'jamie', time: null, at: null, points: 0, completed: true }
     ],
@@ -265,21 +265,28 @@
   demo.me = demo.members[demo.meKey] || demo.members.jamie;
 
   // Rewards. Alex's homework streak is the one on the streak card, so Movie
-  // night is 2 days away, as the design says. `earned` is Alex's lifetime points.
+  // night is 2 days away, as the design says.
   demo.rewards = [
     { id: 'r-movie', label: 'Movie night', kind: 'streak', days: 7, taskTitle: 'Homework', holder: 'alex' },
     { id: 'r-icecream', label: 'Ice cream', kind: 'points', cost: 40 },
     { id: 'r-zoo', label: 'Trip to the zoo', kind: 'points', cost: 150 }
   ];
-  demo.earned = { alex: 125 };
+  // Points from days the demo does not show. Today's ticks add to these, so
+  // Alex starts at 115 + 10 (Homework, done today) - 40 (Ice cream) = 85.
+  demo.earnedBefore = { alex: 115 };
   demo.redemptions = [
     { id: 'd-1', reward: 'r-icecream', member: 'alex', points: 40, status: 'approved', asked: false, by: 'jamie', when: 'Saturday' }
   ];
 
+  // As points_balance in 0012: everything awarded on the occurrences someone
+  // now holds, less what they spent and what is asked for.
   function demoBalance(key) {
+    const today = demo.occurrences.concat(demo.needsYou)
+      .filter(o => o.assignee === key)
+      .reduce((a, o) => a + (o.pointsAwarded || 0), 0);
     const spent = demo.redemptions.filter(d => d.member === key && d.status === 'approved').reduce((a, d) => a + d.points, 0);
     const held = demo.redemptions.filter(d => d.member === key && d.status === 'requested').reduce((a, d) => a + d.points, 0);
-    return { available: (demo.earned[key] || 0) - spent - held, held: held };
+    return { available: (demo.earnedBefore[key] || 0) + today - spent - held, held: held };
   }
 
   // The same checks 0012 makes: a child, enough points, a streak lap unclaimed.
@@ -884,9 +891,15 @@
       };
     },
 
+    // Awards as the occurrence_award trigger in 0008 does: a child earns the
+    // task's points on the tick, and loses them on the untick.
     async setOccurrenceDone(id, done) {
       const row = demo.occurrences.find(o => o.id === id) || demo.needsYou.find(o => o.id === id);
-      if (row) row.completed = done;
+      if (!row) return true;
+      if (done && row.skipped) throw new Error('that one was skipped');
+      const holder = demo.members[row.assignee];
+      row.completed = done;
+      row.pointsAwarded = done && holder && holder.role === 'child' ? (row.points || 0) : 0;
       return true;
     },
 
